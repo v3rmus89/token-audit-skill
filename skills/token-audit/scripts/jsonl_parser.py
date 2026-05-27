@@ -270,20 +270,177 @@ def parse_turn(raw: dict) -> Optional[Turn]:
 # ─────────────────────────────────────────────────────────────────
 
 
-def iter_session_jsonls(
-    claude_projects_dir: Path = Path.home() / ".claude" / "projects",
+COWORK_SESSIONS_DIR = (
+    Path.home() / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions"
+)
+
+
+def iter_cowork_session_jsonls(
+    cowork_dir: Path = COWORK_SESSIONS_DIR,
     since_days: Optional[int] = None,
 ) -> Iterator[Path]:
-    """Yield JSONL paths, optionally filtered by mtime."""
-    if not claude_projects_dir.exists():
+    """Yield JSONL transcript paths from Claude Cowork (local agent mode) sessions.
+
+    Cowork stores each session as `local_<uuid>/.claude/projects/<long>/<id>.jsonl`,
+    completely separate from `~/.claude/projects/`. We skip the sibling
+    `audit.jsonl` files (those are Cowork-level audit logs with a different
+    schema, not Claude conversation transcripts).
+    """
+    if not cowork_dir.exists():
         return
     cutoff_ts = None
     if since_days is not None:
         cutoff_ts = datetime.now(timezone.utc).timestamp() - (since_days * 86400)
-    for p in claude_projects_dir.rglob("*.jsonl"):
+    for p in cowork_dir.rglob("*.jsonl"):
+        if p.name == "audit.jsonl":
+            continue
+        if ".claude/projects" not in str(p):
+            continue
         if cutoff_ts is not None and p.stat().st_mtime < cutoff_ts:
             continue
         yield p
+
+
+_COWORK_TITLE_CACHE: dict[str, str] = {}
+
+
+def _strip_skip_prefixes(text: str) -> str:
+    """Drop common non-prompt wrappers so we can find the user's first real text."""
+    t = text.strip()
+    # Pull text out of <uploaded_files>...</uploaded_files> blocks: take whatever
+    # the user typed AFTER the closing tag, if any.
+    if t.startswith("<uploaded_files>"):
+        end = t.find("</uploaded_files>")
+        if end >= 0:
+            t = t[end + len("</uploaded_files>"):].strip()
+    return t
+
+
+def _is_real_user_prompt(text: str) -> bool:
+    if not text or not text.strip():
+        return False
+    head = text.lstrip()[:200]
+    if head.startswith(("<system-reminder>", "<task-notification", "<command-name>")):
+        return False
+    if head.startswith("[Request") or "tool_result" in head[:50]:
+        return False
+    return True
+
+
+def _extract_first_user_prompt(jsonl_path: Path) -> Optional[str]:
+    """Read up to ~1000 lines of a transcript JSONL and return the first
+    real (non-system, non-tool-result) user prompt as plain text.
+    Returns None if nothing usable is found.
+    """
+    try:
+        with jsonl_path.open("r", encoding="utf-8", errors="replace") as f:
+            for i, line in enumerate(f):
+                if i > 1000:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    raw = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if raw.get("type") != "user":
+                    continue
+                msg = raw.get("message") or {}
+                content = msg.get("content")
+                text = ""
+                if isinstance(content, str):
+                    text = content
+                elif isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, dict) and item.get("type") == "text":
+                            text = item.get("text", "") or ""
+                            if text:
+                                break
+                if not text:
+                    continue
+                text = _strip_skip_prefixes(text)
+                if _is_real_user_prompt(text):
+                    return text
+    except Exception:
+        return None
+    return None
+
+
+def _title_from_prompt(prompt: str, max_len: int = 60) -> str:
+    """Compress a long first prompt down to a sidebar-style title."""
+    # First non-empty line, whitespace-collapsed.
+    line = next((ln.strip() for ln in prompt.splitlines() if ln.strip()), "").strip()
+    line = " ".join(line.split())
+    if len(line) > max_len:
+        line = line[: max_len - 1].rstrip() + "…"
+    return line
+
+
+def _cowork_project_label(jsonl_path: Path) -> Optional[str]:
+    """If this JSONL lives inside a Cowork session dir, return a project label
+    like 'Cowork: read our project and try to access boxette.uz'. Subagent
+    JSONLs share the parent session's label so they group together.
+    Returns None if the path is not under the Cowork tree.
+    """
+    parts = jsonl_path.parts
+    local_dir: Optional[Path] = None
+    for i, part in enumerate(parts):
+        if part.startswith("local_"):
+            local_dir = Path(*parts[: i + 1])
+            short = part.removeprefix("local_").split("-", 1)[0]
+            break
+    if local_dir is None:
+        return None
+    key = str(local_dir)
+    if key in _COWORK_TITLE_CACHE:
+        return _COWORK_TITLE_CACHE[key]
+
+    # Find the main (non-subagent) transcript JSONL inside this local_<uuid>
+    # dir. The largest such file is reliably the main conversation.
+    candidates: list[Path] = []
+    projects_root = local_dir / ".claude" / "projects"
+    if projects_root.is_dir():
+        for p in projects_root.rglob("*.jsonl"):
+            if "subagents" in p.parts:
+                continue
+            if p.name == "audit.jsonl":
+                continue
+            candidates.append(p)
+    label: str
+    if candidates:
+        main = max(candidates, key=lambda p: p.stat().st_size)
+        prompt = _extract_first_user_prompt(main)
+        if prompt:
+            label = f"Cowork: {_title_from_prompt(prompt)}"
+        else:
+            label = f"cowork-{short}"
+    else:
+        label = f"cowork-{short}"
+    _COWORK_TITLE_CACHE[key] = label
+    return label
+
+
+def iter_session_jsonls(
+    claude_projects_dir: Path = Path.home() / ".claude" / "projects",
+    since_days: Optional[int] = None,
+) -> Iterator[Path]:
+    """Yield JSONL paths, optionally filtered by mtime.
+
+    Walks both `~/.claude/projects/` (Claude Code) AND
+    `~/Library/Application Support/Claude/local-agent-mode-sessions/`
+    (Claude Cowork) so the audit sees the full picture.
+    """
+    cutoff_ts = None
+    if since_days is not None:
+        cutoff_ts = datetime.now(timezone.utc).timestamp() - (since_days * 86400)
+    if claude_projects_dir.exists():
+        for p in claude_projects_dir.rglob("*.jsonl"):
+            if cutoff_ts is not None and p.stat().st_mtime < cutoff_ts:
+                continue
+            yield p
+    # Also include Cowork sessions.
+    yield from iter_cowork_session_jsonls(since_days=since_days)
 
 
 def parse_session(jsonl_path: Path, since: Optional[datetime] = None) -> Session:
@@ -334,6 +491,15 @@ def parse_session(jsonl_path: Path, since: Optional[datetime] = None) -> Session
             _accumulate(session, turn)
 
     session.turn_count = len(session.turns)
+
+    # Cowork sessions have a sandbox cwd ending in `/outputs` — collapse them
+    # all to "outputs" in the project view, which hides them. Replace with a
+    # synthetic label like "cowork-622109bf" so each Cowork session is visible
+    # and grouped by its own local_<uuid>.
+    cowork_label = _cowork_project_label(jsonl_path)
+    if cowork_label is not None:
+        session.cwd = cowork_label
+
     return session
 
 
